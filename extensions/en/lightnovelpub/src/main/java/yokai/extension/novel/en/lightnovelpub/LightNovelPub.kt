@@ -65,7 +65,7 @@ class LightNovelPub : NovelSource() {
         supportedSorts = listOf("popular", "latest"),
         supportsSortDirection = false,
         supportsSearch = true,
-        supportsComments = false
+        supportsComments = true
     )
 
     // ===== Search =====
@@ -248,10 +248,88 @@ class LightNovelPub : NovelSource() {
     }
 
     // ===== Chapter Comments =====
-    // The current site (lightnovelpub.io) does not currently support chapter comments via API.
-    // Comment support can be re-enabled if the API adds it in the future.
 
+    /**
+     * LightNovelPub provides a JSON API for chapter comments:
+     *   GET /api/comments/?comment_type=chapter&commentable_id={id}&sort=newest&page=N&parent_only=true
+     *
+     * The chapter ID is extracted from the chapter page's <meta name="chapter-id"> tag.
+     * The API returns top-level comments with inline `replies` arrays (already nested),
+     * plus a `pagination` object with `total_pages` and `has_next`.
+     *
+     * Comment fields: id, content, author.{username,profile_image_url}, total_likes,
+     * reply_count, replies[], created_at (ISO 8601 with microseconds + offset).
+     */
     override suspend fun getChapterComments(chapterUrl: String): List<NovelComment> {
-        return emptyList()
+        val doc = getDocument(chapterUrl)
+        val chapterId = doc.selectFirst("meta[name=chapter-id]")?.attr("content")
+            ?.takeIf { it.isNotBlank() } ?: return emptyList()
+
+        val comments = mutableListOf<NovelComment>()
+        var page = 1
+        var hasMore = true
+
+        while (hasMore && page <= 10) {
+            val url = "$apiUrl/api/comments/?comment_type=chapter&commentable_id=$chapterId&sort=newest&page=$page&parent_only=true"
+            val response = get(url)
+            val body = response.body?.string() ?: break
+            val jsonObj = try {
+                json.parseToJsonElement(body).jsonObject
+            } catch (_: Exception) { break }
+
+            val commentsArray = jsonObj["comments"]?.jsonArray ?: break
+            commentsArray.forEach { el ->
+                parseComment(el.jsonObject)?.let { comments.add(it) }
+            }
+
+            val pagination = jsonObj["pagination"]?.jsonObject
+            hasMore = pagination?.get("has_next")?.jsonPrimitive?.contentOrNull == "true"
+            page++
+        }
+
+        return comments
+    }
+
+    private fun parseComment(obj: JsonObject): NovelComment? {
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull ?: return null
+        val author = obj["author"]?.jsonObject
+        val username = author?.get("username")?.jsonPrimitive?.contentOrNull ?: "Unknown"
+        val avatarUrl = author?.get("profile_image_url")?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() && !it.contains("default-avatar") }
+            ?.let { if (it.startsWith("http")) it else "$baseUrl$it" }
+        val content = obj["content"]?.jsonPrimitive?.contentOrNull ?: ""
+        val likes = obj["total_likes"]?.jsonPrimitive?.intOrNull ?: 0
+        val dateStr = obj["created_at"]?.jsonPrimitive?.contentOrNull
+        val repliesArray = obj["replies"] as? JsonArray
+        val replies = repliesArray?.mapNotNull { parseComment(it.jsonObject) } ?: emptyList()
+
+        return NovelComment(
+            id = id,
+            userName = username,
+            avatarUrl = avatarUrl,
+            content = content,
+            likes = likes,
+            replyCount = replies.size,
+            date = parseIsoDate(dateStr),
+            replies = replies,
+        )
+    }
+
+    private fun parseIsoDate(dateStr: String?): Long {
+        if (dateStr.isNullOrBlank()) return 0L
+        // Format: 2026-06-30T01:17:19.013194+00:00
+        return try {
+            java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX", java.util.Locale.US)
+                .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                .parse(dateStr)?.time ?: 0L
+        } catch (_: Exception) {
+            try {
+                java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US)
+                    .apply { timeZone = java.util.TimeZone.getTimeZone("UTC") }
+                    .parse(dateStr)?.time ?: 0L
+            } catch (_: Exception) {
+                0L
+            }
+        }
     }
 }

@@ -1217,12 +1217,20 @@ class WebNovel : ConfigurableNovelSource() {
             val data = json.optJSONObject("data") ?: return emptyList()
             val items = data.optJSONArray("commentItems") ?: data.optJSONArray("items") ?: return emptyList()
 
-            (0 until items.length()).mapNotNull { i ->
+            val flatComments = (0 until items.length()).mapNotNull { i ->
                 val item = items.getJSONObject(i)
                 val commentId = item.optString("commentId", item.optString("id", ""))
                 val userName = item.optString("userName", item.optString("nickName", "Anonymous"))
                 val content = item.optString("content", item.optString("body", ""))
                 if (commentId.isBlank() || content.isBlank()) return@mapNotNull null
+
+                val replyCount = item.optInt("replyCount", item.optInt("replyNum", 0))
+                // Fetch replies for comments that have them (limited to avoid excessive requests)
+                val replies = if (replyCount > 0) {
+                    try { fetchReplies(bookId, chapterId, commentId, token) } catch (_: Exception) { emptyList() }
+                } else {
+                    emptyList()
+                }
 
                 NovelComment(
                     id = commentId,
@@ -1230,14 +1238,114 @@ class WebNovel : ConfigurableNovelSource() {
                     avatarUrl = item.optString("userHead", item.optString("head", "")).takeIf { it.isNotBlank() },
                     content = content,
                     likes = item.optInt("likeCount", item.optInt("likeNum", 0)),
-                    replyCount = item.optInt("replyCount", item.optInt("replyNum", 0)),
-                    date = item.optLong("commentTime", item.optLong("time", 0L))
+                    replyCount = replies.size,
+                    date = item.optLong("commentTime", item.optLong("time", 0L)),
+                    replies = replies,
                 )
             }
+
+            // If the API returns parentCommentId, build a nested tree from the flat list.
+            // Otherwise, return the flat list with inline replies already attached.
+            val hasParentIds = flatComments.any { it.id.isNotBlank() } &&
+                runCatching {
+                    items.getJSONObject(0).has("parentCommentId") || items.getJSONObject(0).has("parentId")
+                }.getOrDefault(false)
+
+            if (hasParentIds) buildReplyTree(items, flatComments) else flatComments
         } catch (e: Exception) {
             android.util.Log.e("WebNovel", "Comments error: ${e.message}")
             emptyList()
         }
+    }
+
+    /**
+     * Fetch replies for a single comment via the GetReplyComments endpoint.
+     * The Qidian/WebNovel API serves replies at /go/pcm/comment/GetReplyComments.
+     */
+    private suspend fun fetchReplies(
+        bookId: String,
+        chapterId: String,
+        commentId: String,
+        token: String,
+    ): List<NovelComment> {
+        val url = "$baseUrl/go/pcm/comment/GetReplyComments".toHttpUrlOrNull()?.newBuilder()
+            ?.addQueryParameter("_csrfToken", token)
+            ?.addQueryParameter("bookId", bookId)
+            ?.addQueryParameter("chapterId", chapterId)
+            ?.addQueryParameter("commentId", commentId)
+            ?.addQueryParameter("pageIndex", "1")
+            ?.addQueryParameter("pageSize", "20")
+            ?.addQueryParameter("encryptType", "3")
+            ?.addQueryParameter("_fsae", "0")
+            ?.build()
+            ?: return emptyList()
+
+        return try {
+            val response = get(url.toString()).body?.string() ?: return emptyList()
+            val json = JSONObject(response)
+            val data = json.optJSONObject("data") ?: return emptyList()
+            val items = data.optJSONArray("commentItems") ?: data.optJSONArray("items") ?: return emptyList()
+
+            (0 until items.length()).mapNotNull { i ->
+                val item = items.getJSONObject(i)
+                val replyId = item.optString("commentId", item.optString("id", ""))
+                val userName = item.optString("userName", item.optString("nickName", "Anonymous"))
+                val content = item.optString("content", item.optString("body", ""))
+                if (replyId.isBlank() || content.isBlank()) return@mapNotNull null
+
+                NovelComment(
+                    id = replyId,
+                    userName = userName,
+                    avatarUrl = item.optString("userHead", item.optString("head", "")).takeIf { it.isNotBlank() },
+                    content = content,
+                    likes = item.optInt("likeCount", item.optInt("likeNum", 0)),
+                    replyCount = 0,
+                    date = item.optLong("commentTime", item.optLong("time", 0L)),
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Build a nested reply tree from a flat list when the API returns parentCommentId.
+     */
+    private fun buildReplyTree(
+        items: org.json.JSONArray,
+        flatComments: List<NovelComment>,
+    ): List<NovelComment> {
+        val byId = flatComments.associateBy { it.id }.toMutableMap()
+        val childrenByParent = mutableMapOf<String, MutableList<NovelComment>>()
+
+        for (i in 0 until items.length()) {
+            val item = items.getJSONObject(i)
+            val commentId = item.optString("commentId", item.optString("id", ""))
+            val parentId = item.optString("parentCommentId", item.optString("parentId", ""))
+            if (parentId.isNotBlank() && parentId != "0" && byId.containsKey(parentId)) {
+                val child = byId[commentId] ?: continue
+                childrenByParent.getOrPut(parentId) { mutableListOf() }.add(child)
+            }
+        }
+
+        val parentIds = childrenByParent.keys
+        val topLevel = flatComments.filter { it.id !in parentIds || it.id !in flatComments.map { c -> c.id }.intersect(parentIds) }
+
+        fun build(commentId: String): NovelComment {
+            val comment = byId[commentId] ?: return NovelComment(id = commentId, userName = "Unknown", content = "")
+            val replies = childrenByParent[commentId]?.map { build(it.id) } ?: emptyList()
+            return comment.copy(replyCount = replies.size, replies = replies)
+        }
+
+        // Top-level comments are those whose parentCommentId is empty or "0"
+        val topLevelIds = (0 until items.length()).mapNotNull { i ->
+            val item = items.getJSONObject(i)
+            val commentId = item.optString("commentId", item.optString("id", ""))
+            val parentId = item.optString("parentCommentId", item.optString("parentId", ""))
+            if (parentId.isBlank() || parentId == "0") commentId else null
+        }
+
+        return topLevelIds.mapNotNull { build(it) }
     }
 
     // ===== Internal API helpers =====
