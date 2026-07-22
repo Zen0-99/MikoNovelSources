@@ -219,7 +219,7 @@ class NovelFire : NovelSource() {
         val chapterId = chapterIdRegex.find(html)?.groupValues?.get(1) ?: return emptyList()
         val postId = postIdRegex.find(html)?.groupValues?.get(1) ?: return emptyList()
 
-        val comments = mutableListOf<NovelComment>()
+        val flat = mutableListOf<FlatComment>()
         var cursor = "0"
 
         // Fetch up to 5 pages of comments
@@ -234,8 +234,10 @@ class NovelFire : NovelSource() {
 
             val htmlContent = jsonObj["html"]?.jsonPrimitive?.contentOrNull ?: break
             val commentDoc = Jsoup.parse(htmlContent)
-            val pageComments = commentDoc.select("li").mapNotNull { parseCommentFromHtml(it) }
-            comments.addAll(pageComments)
+            commentDoc.select("li").forEach { li ->
+                val (comment, parentId) = parseCommentFromHtml(li) ?: return@forEach
+                flat.add(FlatComment(comment, parentId))
+            }
 
             val hasMore = jsonObj["has_more_pages"]?.jsonPrimitive?.contentOrNull
             val nextCursor = jsonObj["next_cursor"]?.jsonPrimitive?.contentOrNull
@@ -244,10 +246,45 @@ class NovelFire : NovelSource() {
             cursor = nextCursor
         }
 
-        return comments
+        return buildReplyTree(flat)
     }
 
-    private fun parseCommentFromHtml(li: Element): NovelComment? {
+    /**
+     * Build a nested reply tree from a flat list of comments with optional
+     * parent IDs. Comments whose parent is not in the set (or that have no
+     * parent) become top-level comments.
+     */
+    private fun buildReplyTree(
+        flat: List<FlatComment>,
+    ): List<NovelComment> {
+        val byId = flat.associateBy { it.comment.id }
+        val childrenByParent = flat.filter { it.parentId != null }
+            .groupBy { it.parentId!! }
+
+        fun build(commentId: String): NovelComment {
+            val entry = byId[commentId]
+            val comment = entry?.comment ?: NovelComment(
+                id = commentId,
+                userName = "Unknown",
+                content = "",
+            )
+            val replies = childrenByParent[commentId]?.map { build(it.comment.id) } ?: emptyList()
+            return comment.copy(replyCount = replies.size, replies = replies)
+        }
+
+        // Top-level comments: those whose parent ID is null OR whose parent is
+        // not in the set (e.g. parent was on a different page).
+        return flat.filter { it.parentId == null || it.parentId !in byId }
+            .map { build(it.comment.id) }
+    }
+
+    /**
+     * Parse a single <li> comment element. Returns a pair of (comment, parentId)
+     * where parentId is the ID of the comment this one replies to (extracted
+     * from the <a class="text1row" href="#lnw-comment-{id}"> reply indicator),
+     * or null if this <li> is not a comment.
+     */
+    private fun parseCommentFromHtml(li: Element): Pair<NovelComment, String?>? {
         val commentItem = li.selectFirst("div.comment-item") ?: return null
         val commentId = commentItem.attr("data-comid")
 
@@ -259,13 +296,29 @@ class NovelFire : NovelSource() {
         val dateStr = commentItem.selectFirst(".post-date")?.text()
         val dateTimestamp = parseDate(dateStr) ?: 0L
 
+        // Reply indicator: <a class="text1row" href="#lnw-comment-{parentId}">
+        // The text is the parent comment's author name. Extract the parent ID.
+        val replyLink = commentItem.selectFirst("a.text1row")
+        val parentId = replyLink?.attr("href")
+            ?.removePrefix("#lnw-comment-")
+            ?.takeIf { it.isNotBlank() }
+
         return NovelComment(
             id = commentId,
             userName = username,
             avatarUrl = avatarUrl,
             content = content,
             likes = likes,
-            date = dateTimestamp
-        )
+            date = dateTimestamp,
+        ) to parentId
     }
 }
+
+/**
+ * Flat comment entry with optional parent ID — used to build a nested reply
+ * tree after all comment pages have been fetched.
+ */
+private data class FlatComment(
+    val comment: NovelComment,
+    val parentId: String?,
+)
