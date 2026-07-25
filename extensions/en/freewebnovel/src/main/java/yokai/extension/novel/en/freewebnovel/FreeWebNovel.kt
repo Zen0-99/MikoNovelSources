@@ -117,8 +117,12 @@ class FreeWebNovel : ConfigurableNovelSource() {
     override suspend fun search(query: String, page: Int): List<NovelSearchResult> {
         if (page > 1) return emptyList()
 
+        // FreeWebNovel's search page uses a different HTML structure than the browse
+        // pages. The browse pages use div.li-row, but the search results page uses
+        // .col-content .con .txt h3 a for the title links.
+        // The URL must have a trailing slash (/search/) for the POST to return results.
         val response = postForm(
-            url = "$baseUrl/search",
+            url = "$baseUrl/search/",
             data = mapOf("searchkey" to query),
             headerMap = mapOf(
                 "Referer" to baseUrl,
@@ -126,6 +130,37 @@ class FreeWebNovel : ConfigurableNovelSource() {
             )
         )
         val document = Jsoup.parse(response, baseUrl)
+        return parseSearchResults(document)
+    }
+
+    /**
+     * Parse search results from the /search/ page.
+     * Structure: .col-content .con .txt h3 a (title link)
+     *            .col-content .con .pic img (cover image)
+     * This differs from the browse pages which use div.li-row.
+     */
+    private fun parseSearchResults(document: Document): List<NovelSearchResult> {
+        // Try the search-specific selector first
+        val searchItems = document.select(".col-content .con")
+        if (searchItems.isNotEmpty()) {
+            return searchItems.mapNotNull { con ->
+                val titleElement = con.selectFirst(".txt h3 a") ?: con.selectFirst("h3 a") ?: return@mapNotNull null
+                val title = titleElement.attr("title").ifBlank { titleElement.text() }.trim()
+                val url = titleElement.attr("href")
+                if (title.isBlank() || url.isBlank()) return@mapNotNull null
+
+                val coverUrl = con.selectFirst(".pic img")?.attr("src")?.let { fixUrl(it) }
+
+                NovelSearchResult(
+                    title = title,
+                    url = fixUrl(url),
+                    coverUrl = coverUrl
+                )
+            }.distinctBy { it.url }
+        }
+
+        // Fall back to the browse-style selector (div.li-row) in case the site
+        // reuses the same layout for search results.
         return parseNovelList(document)
     }
 
