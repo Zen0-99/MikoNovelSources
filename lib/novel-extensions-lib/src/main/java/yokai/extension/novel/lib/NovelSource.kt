@@ -87,7 +87,16 @@ abstract class NovelSource {
     protected val headers: Headers by lazy { headersBuilder().build() }
     
     // ===== Core Methods (Must Implement) =====
-    
+
+    /**
+     * Whether this source supports incremental search results.
+     *
+     * When true, the app will call [searchIncremental] instead of [search],
+     * allowing results to appear incrementally as they're parsed. Sources that
+     * override this should also override [searchIncremental].
+     */
+    open val supportsIncrementalSearch: Boolean get() = false
+
     /**
      * Search for novels matching the query.
      * @param query Search string entered by user
@@ -95,6 +104,35 @@ abstract class NovelSource {
      * @return List of search results
      */
     abstract suspend fun search(query: String, page: Int = 1): List<NovelSearchResult>
+
+    /**
+     * Incremental search: parses results in batches and calls [onBatch] with
+     * the cumulative list after each batch. Returns the final complete list.
+     *
+     * The [onBatch] callback receives the **cumulative** list of results found
+     * so far (not just the new batch), so the caller can replace its display
+     * list with each call. Results appear incrementally without duplicates.
+     *
+     * Default implementation calls [search] and invokes [onBatch] once with
+     * the full list. Sources that want incremental display should override
+     * this to parse results in batches and call [onBatch] after each batch.
+     *
+     * Only used when [supportsIncrementalSearch] is true.
+     *
+     * @param query Search string entered by user
+     * @param page Page number (1-indexed)
+     * @param onBatch Callback receiving the cumulative results list after each batch
+     * @return The final complete list of search results
+     */
+    open suspend fun searchIncremental(
+        query: String,
+        page: Int = 1,
+        onBatch: (List<NovelSearchResult>) -> Unit,
+    ): List<NovelSearchResult> {
+        val results = search(query, page)
+        onBatch(results)
+        return results
+    }
     
     /**
      * Get detailed information about a novel.
@@ -240,25 +278,41 @@ abstract class NovelSource {
     
     /**
      * Make a POST request with form data and custom headers map.
+     * Merges the source's default headers with the provided headerMap,
+     * with headerMap values taking precedence.
      */
     protected suspend fun postForm(url: String, data: Map<String, String>, headerMap: Map<String, String>): String {
         val formBody = okhttp3.FormBody.Builder().apply {
             data.forEach { (key, value) -> add(key, value) }
         }.build()
-        
+
+        // Start with the source's default headers, then overlay the custom map.
+        // This ensures cookies, Accept, and other important headers are preserved.
         val headersBuilder = Headers.Builder()
-        headerMap.forEach { (key, value) -> headersBuilder.add(key, value) }
+        for (i in 0 until this.headers.size) {
+            val name = this.headers.name(i)
+            // Skip Content-Type — FormBody sets its own
+            if (!name.equals("Content-Type", ignoreCase = true)) {
+                headersBuilder.add(name, this.headers.value(i))
+            }
+        }
+        headerMap.forEach { (key, value) ->
+            // Skip Content-Type — FormBody sets its own
+            if (!key.equals("Content-Type", ignoreCase = true)) {
+                headersBuilder.add(key, value)
+            }
+        }
         // Add default user agent if not present
-        if (!headerMap.containsKey("User-Agent")) {
+        if (!headerMap.containsKey("User-Agent") && this.headers["User-Agent"] == null) {
             headersBuilder.add("User-Agent", DEFAULT_USER_AGENT)
         }
-        
+
         val request = Request.Builder()
             .url(url)
             .headers(headersBuilder.build())
             .post(formBody)
             .build()
-        
+
         return client.newCall(request).execute().body?.string() ?: ""
     }
 

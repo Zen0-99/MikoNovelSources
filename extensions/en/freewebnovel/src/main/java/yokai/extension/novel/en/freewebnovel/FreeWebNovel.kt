@@ -117,20 +117,47 @@ class FreeWebNovel : ConfigurableNovelSource() {
     override suspend fun search(query: String, page: Int): List<NovelSearchResult> {
         if (page > 1) return emptyList()
 
-        // FreeWebNovel's search page uses a different HTML structure than the browse
-        // pages. The browse pages use div.li-row, but the search results page uses
-        // .col-content .con .txt h3 a for the title links.
-        // The URL must have a trailing slash (/search/) for the POST to return results.
-        val response = postForm(
-            url = "$baseUrl/search/",
-            data = mapOf("searchkey" to query),
-            headerMap = mapOf(
-                "Referer" to baseUrl,
-                "Content-Type" to "application/x-www-form-urlencoded"
+        android.util.Log.i("FreeWebNovel", "search: query='$query', page=$page")
+
+        // Try GET first — it's faster than POST (no form body to parse) and
+        // FreeWebNovel's search endpoint accepts both GET and POST.
+        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
+
+        // Method 1: GET with searchkey query parameter (fastest)
+        var results: List<NovelSearchResult> = emptyList()
+        try {
+            val getUrl = "$baseUrl/search/?searchkey=$encodedQuery"
+            val document = getDocument(getUrl)
+            results = parseSearchResults(document)
+            android.util.Log.i("FreeWebNovel", "search: GET results=${results.size}")
+        } catch (e: Exception) {
+            android.util.Log.w("FreeWebNovel", "search: GET failed: ${e.message}")
+        }
+
+        if (results.isNotEmpty()) return results
+
+        // Method 2: POST with searchkey form field (documented method)
+        try {
+            val response = postForm(
+                url = "$baseUrl/search/",
+                data = mapOf("searchkey" to query),
+                headerMap = mapOf(
+                    "Referer" to baseUrl,
+                    "Origin" to baseUrl,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                ),
             )
-        )
-        val document = Jsoup.parse(response, baseUrl)
-        return parseSearchResults(document)
+            if (response.isNotBlank()) {
+                val document = Jsoup.parse(response, baseUrl)
+                results = parseSearchResults(document)
+                android.util.Log.i("FreeWebNovel", "search: POST results=${results.size}")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("FreeWebNovel", "search: POST failed: ${e.message}")
+        }
+
+        return results
     }
 
     /**
@@ -140,8 +167,11 @@ class FreeWebNovel : ConfigurableNovelSource() {
      * This differs from the browse pages which use div.li-row.
      */
     private fun parseSearchResults(document: Document): List<NovelSearchResult> {
+        android.util.Log.i("FreeWebNovel", "parseSearchResults: title='${document.title()}', body length=${document.body().html().length}")
+
         // Try the search-specific selector first
         val searchItems = document.select(".col-content .con")
+        android.util.Log.i("FreeWebNovel", "parseSearchResults: .col-content .con items=${searchItems.size}")
         if (searchItems.isNotEmpty()) {
             return searchItems.mapNotNull { con ->
                 val titleElement = con.selectFirst(".txt h3 a") ?: con.selectFirst("h3 a") ?: return@mapNotNull null
@@ -161,7 +191,9 @@ class FreeWebNovel : ConfigurableNovelSource() {
 
         // Fall back to the browse-style selector (div.li-row) in case the site
         // reuses the same layout for search results.
-        return parseNovelList(document)
+        val fallbackResults = parseNovelList(document)
+        android.util.Log.i("FreeWebNovel", "parseSearchResults: fallback parseNovelList results=${fallbackResults.size}")
+        return fallbackResults
     }
 
     // ===== Browse =====

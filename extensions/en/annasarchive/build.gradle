@@ -27,14 +27,14 @@ android {
         applicationId "yokai.extension.novel.en.annasarchive"
         minSdk 21
         targetSdk 34
-        versionCode 13
-        versionName "1.2.1"
+        versionCode 18
+        versionName "1.3.4"
 
         manifestPlaceholders = [
             extName: "Anna's Archive",
             extClass: ".AnnasArchiveFactory",
-            extVersionCode: "13",
-            extVersionName: "1.2.1",
+            extVersionCode: "18",
+            extVersionName: "1.3.4",
             extNsfw: "false"
         ]
     }

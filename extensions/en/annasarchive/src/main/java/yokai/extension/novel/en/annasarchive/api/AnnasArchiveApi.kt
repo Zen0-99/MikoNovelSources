@@ -10,6 +10,7 @@ import yokai.extension.novel.en.annasarchive.model.AnnasBookResult
 import yokai.extension.novel.en.annasarchive.model.AnnasDownloadLink
 import yokai.extension.novel.en.annasarchive.model.DownloadLinkType
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * Client for interacting with Anna's Archive website.
@@ -39,6 +40,19 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
     private var workingBaseUrl: String? = null
 
     /**
+     * Fast-timeout client for domain discovery. Uses a short 8-second
+     * connect timeout so we don't waste 30+ seconds on dead domains during
+     * the initial search. Once a working domain is found, all subsequent
+     * requests use the main [client] (which may have longer timeouts).
+     */
+    private val fastClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
      * Search Anna's Archive for EPUB books matching [query].
      * Uses the HTML search page with ext=epub filter.
      */
@@ -47,11 +61,85 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         val path = "/search?ext=epub&sort=&q=$encodedQuery&page=$page"
 
         val (html, baseUrl) = fetchHtmlWithFallback(path)
-        // Anna's Archive wraps some content in HTML comments — unwrap them
-        val unwrapped = html.replace(Regex("<!--([\\W\\w]*?)-->")) { it.groupValues[1] }
+        // Anna's Archive wraps some content in HTML comments — unwrap them.
+        // Using simple string replace is faster than regex (per nana project approach).
+        val unwrapped = html.replace("<!--", "").replace("-->", "")
         val document = Jsoup.parse(unwrapped, baseUrl + path)
 
         return parseSearchResults(document)
+    }
+
+    /**
+     * Incremental search: fetch the search page and emit results in batches
+     * as they're parsed. Each emission contains the cumulative list of results
+     * found so far, so the caller can replace its list with each emission.
+     *
+     * The HTML is fetched once, then parsing happens in batches of [batchSize]
+     * items. This lets the UI show results progressively without waiting for
+     * the full page to be parsed.
+     *
+     * @param query Search query string
+     * @param page Page number (1-indexed)
+     * @param batchSize Number of results to parse before each emission (default 5)
+     * @return Flow emitting cumulative lists of search results
+     */
+    fun searchIncremental(query: String, page: Int = 1, batchSize: Int = 5): kotlinx.coroutines.flow.Flow<List<AnnasBookResult>> = kotlinx.coroutines.flow.flow {
+        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
+        val path = "/search?ext=epub&sort=&q=$encodedQuery&page=$page"
+
+        val (html, baseUrl) = fetchHtmlWithFallback(path)
+        val unwrapped = html.replace("<!--", "").replace("-->", "")
+        val document = Jsoup.parse(unwrapped, baseUrl + path)
+
+        // Parse incrementally — emit batches as we go
+        val allResults = parseSearchResultsIncremental(document, batchSize) { batch ->
+            emit(batch)
+        }
+        // Only emit the final batch if it wasn't already emitted by the parser
+        // (i.e., the last batch was partial and smaller than batchSize)
+        val lastBatchSize = allResults.size % batchSize
+        if (lastBatchSize != 0 && allResults.isNotEmpty()) {
+            emit(allResults)
+        }
+    }
+
+    /**
+     * Incremental search with callback: fetches the search page and parses
+     * results in batches, calling [onBatch] with the cumulative list after
+     * each batch. Returns the final complete list.
+     *
+     * This is the callback-based version used by extensions that need to
+     * forward batches to the app without using Flow directly.
+     *
+     * @param query Search query string
+     * @param page Page number (1-indexed)
+     * @param batchSize Number of results to parse before each callback (default 5)
+     * @param onBatch Callback receiving the cumulative list of results after each batch
+     * @return The final complete list of search results
+     */
+    suspend fun searchIncrementalWithCallback(
+        query: String,
+        page: Int = 1,
+        batchSize: Int = 5,
+        onBatch: (List<AnnasBookResult>) -> Unit,
+    ): List<AnnasBookResult> {
+        val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
+        val path = "/search?ext=epub&sort=&q=$encodedQuery&page=$page"
+
+        val (html, baseUrl) = fetchHtmlWithFallback(path)
+        val unwrapped = html.replace("<!--", "").replace("-->", "")
+        val document = Jsoup.parse(unwrapped, baseUrl + path)
+
+        val allResults = parseSearchResultsIncremental(document, batchSize) { batch ->
+            onBatch(batch)
+        }
+        // Only emit the final batch if it wasn't already emitted by the parser
+        // (i.e., the last batch was partial and smaller than batchSize)
+        val lastBatchSize = allResults.size % batchSize
+        if (lastBatchSize != 0 && allResults.isNotEmpty()) {
+            onBatch(allResults)
+        }
+        return allResults
     }
 
     /**
@@ -61,7 +149,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         val path = "/search?ext=epub&sort=newest&page=$page"
 
         val (html, baseUrl) = fetchHtmlWithFallback(path)
-        val unwrapped = html.replace(Regex("<!--([\\W\\w]*?)-->")) { it.groupValues[1] }
+        val unwrapped = html.replace("<!--", "").replace("-->", "")
         val document = Jsoup.parse(unwrapped, baseUrl + path)
 
         return parseSearchResults(document)
@@ -136,7 +224,13 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
                 .distinctBy { it.attr("href") }
         }
 
-        return links.mapIndexedNotNull { index, element ->
+        // Limit to first 25 results for faster parsing and display.
+        // Anna's Archive returns 50 results per page, but most users only
+        // look at the first few. This cuts parsing time in half.
+        val maxResults = 25
+        val limitedLinks = if (links.size > maxResults) links.take(maxResults) else links
+
+        return limitedLinks.mapIndexedNotNull { index, element ->
             val positionalCover = orderedCovers.getOrNull(index)
             if (titleLinks.isNotEmpty()) {
                 parseSearchResultItemNew(element, document, positionalCover, coverByMd5)
@@ -144,6 +238,66 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
                 parseSearchResultItem(element, positionalCover, coverByMd5)
             }
         }
+    }
+
+    /**
+     * Parse search results incrementally, calling [onBatch] with the cumulative
+     * list after every [batchSize] items are parsed. Returns the full list.
+     *
+     * This is used by [searchIncremental] to emit results in batches via a Flow,
+     * so the UI can display results progressively without waiting for all items
+     * to be parsed.
+     */
+    private suspend fun parseSearchResultsIncremental(
+        document: Document,
+        batchSize: Int,
+        onBatch: suspend (List<AnnasBookResult>) -> Unit,
+    ): List<AnnasBookResult> {
+        val coverByMd5 = buildCoverMap(document)
+        val orderedCovers = document.select("img[src*=covers], img[data-src*=covers]")
+            .mapNotNull { img ->
+                (img.attr("src").ifBlank { img.attr("data-src") })
+                    .takeIf { it.isNotBlank() }?.let { fixCoverUrl(it) }
+            }
+
+        val titleLinks: List<Element> = document.select("a.js-vim-focus")
+            .toList()
+            .filter { it.attr("href").contains("/md5/") }
+            .distinctBy { it.attr("href") }
+
+        val links = if (titleLinks.isNotEmpty()) {
+            titleLinks
+        } else {
+            document.select("a[href*='/md5/']")
+                .toList()
+                .filter { element ->
+                    val href = element.attr("href")
+                    href.matches(Regex(".*/md5/[a-fA-F0-9]+$")) &&
+                        element.text().isNotBlank()
+                }
+                .distinctBy { it.attr("href") }
+        }
+
+        val maxResults = 25
+        val limitedLinks = if (links.size > maxResults) links.take(maxResults) else links
+
+        val results = mutableListOf<AnnasBookResult>()
+        for ((index, element) in limitedLinks.withIndex()) {
+            val positionalCover = orderedCovers.getOrNull(index)
+            val result = if (titleLinks.isNotEmpty()) {
+                parseSearchResultItemNew(element, document, positionalCover, coverByMd5)
+            } else {
+                parseSearchResultItem(element, positionalCover, coverByMd5)
+            }
+            if (result != null) {
+                results.add(result)
+                // Emit a batch every batchSize items
+                if (results.size % batchSize == 0) {
+                    onBatch(results.toList())
+                }
+            }
+        }
+        return results.toList()
     }
 
     /**
@@ -210,26 +364,28 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         val title = element.text()?.trim() ?: return null
         if (title.isBlank() || title.length < 2) return null
 
+        // The cover image lives in a sibling column within the same row container
+        // (div.flex). The ancestor scan searches all descendants of each parent,
+        // so it will find the cover img even though it's in a sibling element.
+        // Priority: 1) ancestor scan (most reliable — finds cover in same row),
+        //            2) md5 map, 3) positional (fragile — breaks if covers missing).
+        val coverUrl = run {
+            // 1) Ancestor scan: find the row container (div.flex) and get its cover img
+            val coverImg = element.parents().firstNotNullOfOrNull { parent ->
+                if (parent.className().contains("flex")) {
+                    parent.selectFirst("img[src*=covers], img[data-src*=covers]")
+                        ?: parent.selectFirst("img")
+                } else null
+            }
+            coverImg?.let { img ->
+                val src = img.attr("src").ifBlank { img.attr("data-src") }
+                if (src.isNotBlank()) fixCoverUrl(src) else null
+            }
+        } ?: coverByMd5[md5] ?: positionalCover
+
         // The content column (div.flex.flex-col) holds the title, author, publisher and
         // file info, but NOT the cover image, which lives in a sibling column.
         val container = element.parents().firstOrNull { it.className().contains("flex") }
-
-        // 1) positional, 2) md5 map, 3) ancestor scan fallback.
-        val coverUrl = positionalCover
-            ?: coverByMd5[md5]
-            ?: run {
-                val coverImg =
-                    element.parents().firstNotNullOfOrNull { parent ->
-                        parent.selectFirst("img[src*=covers], img[data-src*=covers]")
-                    } ?: element.parents().firstNotNullOfOrNull { parent ->
-                        parent.selectFirst("img")
-                    }
-
-                coverImg?.let { img ->
-                    val src = img.attr("src").ifBlank { img.attr("data-src") }
-                    if (src.isNotBlank()) fixCoverUrl(src) else null
-                }
-            }
 
         // Author: find anchor with icon-[mdi--user-edit] span
         val author = container?.selectFirst("a:has(span[class*=user-edit])")?.text()?.trim()
@@ -270,42 +426,40 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
             ?: document.selectFirst("a:has(span[class*=user-edit])")?.text()?.trim()
 
         // Description: find the div that immediately follows the "description" label
-        // inside js-md5-top-box-description container
+        // inside js-md5-top-box-description container.
+        // IMPORTANT: Only return content from a label that says "description" or "summary".
+        // Do NOT fall back to the first content div if no description label is found,
+        // because that would grab "Alternative filename", "date open sourced", etc.
         val description = document.selectFirst("div.js-md5-top-box-description")?.let { descContainer ->
-            // Strategy 1: Find the label div with text "description", get its next sibling
             val labelDivs = descContainer.select("div.text-xs.text-gray-500")
-            val descLabel = labelDivs.firstOrNull { it.text().trim().equals("description", ignoreCase = true) }
+            // Look for a label that says "description" or "summary"
+            val descLabel = labelDivs.firstOrNull {
+                val text = it.text().trim().lowercase()
+                text == "description" || text == "summary"
+            }
             if (descLabel != null) {
+                // The next sibling div.mb-1 contains the actual description text
                 descLabel.nextElementSibling()?.text()?.trim()
             } else {
-                // Strategy 2: Find all label-content pairs and return the content of the first one
-                // whose label is "description" or the first content div if no labels found
-                val mb1Divs = descContainer.select("div.mb-1")
-                if (labelDivs.isNotEmpty() && mb1Divs.size >= labelDivs.size) {
-                    // Pair label[i] with content[i], find the one labeled "description"
-                    for (i in labelDivs.indices) {
-                        if (labelDivs[i].text().trim().equals("description", ignoreCase = true) && i < mb1Divs.size) {
-                            return@let mb1Divs[i].text().trim()
-                        }
-                    }
-                    // No "description" label found, return first content div
-                    mb1Divs.firstOrNull()?.text()?.trim()
-                } else {
-                    // Fallback: first div.mb-1
-                    mb1Divs.firstOrNull()?.text()?.trim()
-                }
+                // No description/summary label found — return null instead of
+                // grabbing the wrong field (date, filename, etc.)
+                null
             }
         }?.let { desc ->
             // Filter out known metadata patterns that might leak through
+            if (desc.isBlank()) return@let null
             val metadataPatterns = listOf(
                 "Alternative filename", "Alternative title", "Alternative author",
                 "Alternative publisher", "Alternative edition", "metadata comments",
-                "date open sourced"
+                "date open sourced", "zlib/", "lgrsfic/", "lgli/", "lgrs/"
             )
-            if (metadataPatterns.any { desc.startsWith(it, ignoreCase = true) }) {
-                null
-            } else {
-                desc
+            // Also filter out pure dates (YYYY-MM-DD) and very short strings
+            val isDate = desc.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))
+            val isMetadata = metadataPatterns.any { desc.startsWith(it, ignoreCase = true) }
+            val isTooShort = desc.length < 20
+            when {
+                isMetadata || isDate || isTooShort -> null
+                else -> desc
             }
         }
 
@@ -425,11 +579,12 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
     }
 
     private suspend fun fetchHtmlWithFallback(path: String): Pair<String, String> {
-        // Try cached working domain first
+        // Try cached working domain first — this is fast because it skips
+        // the domain discovery phase on subsequent requests.
         val cached = workingBaseUrl
         if (cached != null) {
             try {
-                val html = fetchHtml(cached + path)
+                val html = fetchHtml(cached + path, client)
                 return Pair(html, cached)
             } catch (e: Exception) {
                 // Cached domain failed, clear cache and try all
@@ -437,11 +592,13 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
             }
         }
 
-        // Try all domains in order
+        // Domain discovery: try all domains with a SHORT timeout (fastClient)
+        // so we don't waste 30+ seconds on dead/slow domains. The first domain
+        // that responds is cached for all subsequent requests.
         var lastError: Exception? = null
         for (baseUrl in BASE_URLS) {
             try {
-                val html = fetchHtml(baseUrl + path)
+                val html = fetchHtml(baseUrl + path, fastClient)
                 workingBaseUrl = baseUrl
                 return Pair(html, baseUrl)
             } catch (e: Exception) {
@@ -451,7 +608,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         throw IOException("All Anna's Archive domains failed: ${lastError?.message}", lastError)
     }
 
-    private suspend fun fetchHtml(url: String): String {
+    private suspend fun fetchHtml(url: String, httpClient: OkHttpClient = client): String {
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
@@ -460,7 +617,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
             .build()
 
         return try {
-            client.newCall(request).execute().use { response ->
+            httpClient.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     throw IOException("HTTP ${response.code} for $url")
                 }
