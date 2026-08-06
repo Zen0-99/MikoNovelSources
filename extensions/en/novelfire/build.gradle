@@ -27,14 +27,14 @@ android {
         applicationId "yokai.extension.novel.en.novelfire"
         minSdk 21
         targetSdk 34
-        versionCode 5
-        versionName "1.0.4"
+        versionCode 6
+        versionName "1.0.5"
 
         manifestPlaceholders = [
             extName: "NovelFire",
             extClass: ".NovelFireFactory",
-            extVersionCode: "5",
-            extVersionName: "1.0.4",
+            extVersionCode: "6",
+            extVersionName: "1.0.5",
             extNsfw: "false"
         ]
     }

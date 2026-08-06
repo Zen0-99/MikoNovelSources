@@ -126,48 +126,72 @@ class NovelFire : NovelSource() {
 
     // ===== Chapter List =====
 
+    companion object {
+        private const val CHAPTERS_PER_PAGE = 100
+    }
+
     /**
      * NovelFire has paginated chapter list at /book/<slug>/chapters?page=N
-     * Each page has ~110 chapters.
+     * Each page has ~100 chapters, oldest-first.
      */
     override suspend fun getChapterList(novelUrl: String): List<NovelChapter> {
         val chapters = mutableListOf<NovelChapter>()
         var page = 1
         while (true) {
-            val url = "$novelUrl/chapters?page=$page"
-            val doc = getDocument(url)
-            // Each chapter is <li class="novel-item"> inside <ul class="chapter-list">
-            // <a href="..."><span class="chapter-no">1</span><strong class="chapter-title">Chapter 1 - ...</strong><time class="chapter-update" datetime="2022-06-02 14:30:56">4 years ago</time></a>
-            val pageChapters = doc.select("ul.chapter-list li a[href*=chapter]").mapNotNull { a ->
-                val href = a.absUrl("href")
-                if (href.isBlank()) return@mapNotNull null
-                // Extract the clean title from <strong class="chapter-title">
-                val name = a.selectFirst("strong.chapter-title")?.text()?.trim()
-                    ?: a.attr("title")?.takeIf { it.isNotBlank() }
-                    ?: a.text().trim()
-                // Extract the chapter number from <span class="chapter-no">
-                val chapterNo = a.selectFirst("span.chapter-no")?.text()?.trim()?.toFloatOrNull()
-                // Extract the date from <time class="chapter-update" datetime="...">
-                val dateStr = a.selectFirst("time.chapter-update")?.attr("datetime")
-                val dateUpload = parseChapterDate(dateStr) ?: 0L
-                if (name.isNotBlank() && !name.contains("Chapters")) {
-                    NovelChapter(
-                        name = name,
-                        url = href,
-                        dateUpload = dateUpload,
-                        chapterNumber = chapterNo ?: 0f,
-                    )
-                } else null
-            }.distinctBy { it.url }
+            val (pageChapters, hasNext) = parseChapterPage(novelUrl, page)
             if (pageChapters.isEmpty()) break
             chapters.addAll(pageChapters)
-            // Check for next page
-            val nextLink = doc.selectFirst("a[rel=next]")
-            if (nextLink == null) break
+            if (!hasNext) break
             page++
         }
-        // Site already returns chapters oldest-first (chapter 1 on page 1)
         return chapters
+    }
+
+    /**
+     * Fetch only the pages needed to get chapters beyond what the user already has.
+     * NovelFire returns 100 chapters per page, oldest-first. If the user has N chapters,
+     * new chapters start at page ceil(N/100)+1. We fetch from that page to the end.
+     */
+    override suspend fun getLatestChapters(novelUrl: String, existingCount: Int): List<NovelChapter> {
+        if (existingCount == 0) return getChapterList(novelUrl)
+        val startPage = (existingCount / CHAPTERS_PER_PAGE) + 1
+        val chapters = mutableListOf<NovelChapter>()
+        var page = startPage
+        while (true) {
+            val (pageChapters, hasNext) = parseChapterPage(novelUrl, page)
+            if (pageChapters.isEmpty()) break
+            chapters.addAll(pageChapters)
+            if (!hasNext) break
+            page++
+        }
+        return chapters
+    }
+
+    private suspend fun parseChapterPage(novelUrl: String, page: Int): Pair<List<NovelChapter>, Boolean> {
+        val url = "$novelUrl/chapters?page=$page"
+        val doc = getDocument(url)
+        // Each chapter is <li> inside <ul class="chapter-list">
+        // <a href="..."><span class="chapter-no">1</span><strong class="chapter-title">Chapter 1 - ...</strong><time class="chapter-update" datetime="2022-06-02 14:30:56">4 years ago</time></a>
+        val chapters = doc.select("ul.chapter-list li a[href*=chapter]").mapNotNull { a ->
+            val href = a.absUrl("href")
+            if (href.isBlank()) return@mapNotNull null
+            val name = a.selectFirst("strong.chapter-title")?.text()?.trim()
+                ?: a.attr("title").takeIf { it.isNotBlank() }
+                ?: a.text().trim()
+            val chapterNo = a.selectFirst("span.chapter-no")?.text()?.trim()?.toFloatOrNull()
+            val dateStr = a.selectFirst("time.chapter-update")?.attr("datetime")
+            val dateUpload = parseChapterDate(dateStr) ?: 0L
+            if (name.isNotBlank() && !name.contains("Chapters")) {
+                NovelChapter(
+                    name = name,
+                    url = href,
+                    dateUpload = dateUpload,
+                    chapterNumber = chapterNo ?: 0f,
+                )
+            } else null
+        }.distinctBy { it.url }
+        val hasNext = doc.selectFirst("a[rel=next]") != null
+        return chapters to hasNext
     }
 
     private fun parseChapterDate(dateStr: String?): Long? {
