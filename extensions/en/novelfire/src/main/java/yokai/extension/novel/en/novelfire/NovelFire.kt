@@ -40,6 +40,22 @@ class NovelFire : NovelSource() {
         supportsComments = true
     )
 
+    /**
+     * Ensure a URL is absolute (prepend baseUrl if it's a relative path).
+     * Handles both new relative URLs and legacy absolute URLs stored in the DB.
+     */
+    private fun resolveUrl(url: String): String {
+        return if (url.startsWith("http")) url else "$baseUrl$url"
+    }
+
+    /**
+     * Convert an absolute URL to a relative path for storage.
+     * The app's getNovelUrl() does baseUrl + novel.url, so novel.url must be relative.
+     */
+    private fun toRelativeUrl(url: String): String {
+        return if (url.startsWith(baseUrl)) url.removePrefix(baseUrl) else url
+    }
+
     // ===== Search =====
 
     override suspend fun search(query: String, page: Int): List<NovelSearchResult> {
@@ -48,7 +64,8 @@ class NovelFire : NovelSource() {
         return doc.select("li.novel-item").map { el ->
             val titleLink = el.selectFirst("a")
             val title = titleLink?.attr("title") ?: titleLink?.text() ?: ""
-            val novelUrl = titleLink?.absUrl("href") ?: ""
+            // Store relative path — the app prepends baseUrl when needed
+            val novelUrl = titleLink?.attr("href")?.takeIf { it.isNotBlank() } ?: ""
             val img = el.selectFirst("img")
             val coverUrl = img?.let {
                 it.absUrl("data-src").ifBlank { it.absUrl("src") }
@@ -74,10 +91,9 @@ class NovelFire : NovelSource() {
         return doc.select("li.novel-item").map { el ->
             val titleLink = el.selectFirst("a")
             val title = titleLink?.attr("title") ?: titleLink?.text() ?: ""
-            val novelUrl = titleLink?.absUrl("href") ?: ""
+            val novelUrl = titleLink?.attr("href")?.takeIf { it.isNotBlank() } ?: ""
             val img = el.selectFirst("img")
             val coverUrl = img?.let {
-                // Lazy-loaded: real URL is in data-src, src is a placeholder
                 it.absUrl("data-src").ifBlank { it.absUrl("src") }
             }
             NovelSearchResult(title = title, url = novelUrl, coverUrl = coverUrl)
@@ -87,7 +103,7 @@ class NovelFire : NovelSource() {
     // ===== Novel Details =====
 
     override suspend fun getNovelDetails(url: String): NovelDetails {
-        val doc = getDocument(url)
+        val doc = getDocument(resolveUrl(url))
 
         val title = doc.selectFirst("h1")?.text()?.trim() ?: ""
 
@@ -105,7 +121,6 @@ class NovelFire : NovelSource() {
 
         val statusText = doc.selectFirst("small:contains(Status)")?.parent()?.text()
             ?: doc.selectFirst("li:contains(Status)")?.text()
-        // "Ongoing Status" -> extract just the status word
         val cleanedStatusText = statusText?.replace("(?i)Status".toRegex(), "")?.trim()
         val status = parseNovelStatus(cleanedStatusText)
 
@@ -113,7 +128,7 @@ class NovelFire : NovelSource() {
         val rating = ratingText?.toFloatOrNull()
 
         return NovelDetails(
-            url = url,
+            url = toRelativeUrl(url),
             title = title,
             author = author,
             coverUrl = coverUrl,
@@ -168,12 +183,13 @@ class NovelFire : NovelSource() {
     }
 
     private suspend fun parseChapterPage(novelUrl: String, page: Int): Pair<List<NovelChapter>, Boolean> {
-        val url = "$novelUrl/chapters?page=$page"
+        val absoluteNovelUrl = resolveUrl(novelUrl)
+        val url = "$absoluteNovelUrl/chapters?page=$page"
         val doc = getDocument(url)
         // Each chapter is <li> inside <ul class="chapter-list">
         // <a href="..."><span class="chapter-no">1</span><strong class="chapter-title">Chapter 1 - ...</strong><time class="chapter-update" datetime="2022-06-02 14:30:56">4 years ago</time></a>
         val chapters = doc.select("ul.chapter-list li a[href*=chapter]").mapNotNull { a ->
-            val href = a.absUrl("href")
+            val href = a.attr("href")
             if (href.isBlank()) return@mapNotNull null
             val name = a.selectFirst("strong.chapter-title")?.text()?.trim()
                 ?: a.attr("title").takeIf { it.isNotBlank() }
@@ -214,7 +230,7 @@ class NovelFire : NovelSource() {
     // ===== Chapter Content =====
 
     override suspend fun getChapterContent(chapterUrl: String): String {
-        val doc = getDocument(chapterUrl)
+        val doc = getDocument(resolveUrl(chapterUrl))
         val contentEl = doc.selectFirst("div#content")
             ?: doc.selectFirst("div.chapter-content")
             ?: doc.selectFirst("div.text")
@@ -234,7 +250,7 @@ class NovelFire : NovelSource() {
      *   chapter_id=parseInt("58592219"); post_id=parseInt("2196");
      */
     override suspend fun getChapterComments(chapterUrl: String): List<NovelComment> {
-        val doc = getDocument(chapterUrl)
+        val doc = getDocument(resolveUrl(chapterUrl))
         val html = doc.outerHtml()
 
         // Extract chapter_id and post_id from inline JS
