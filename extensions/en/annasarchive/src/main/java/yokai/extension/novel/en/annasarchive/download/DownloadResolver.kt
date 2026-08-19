@@ -64,7 +64,7 @@ class DownloadResolver {
 
         for (link in libgenLinks) {
             try {
-                val file = downloadFromLibgen(link.url, client, tempDir, details.md5)
+                val file = downloadFromLibgen(link.url, client, tempDir, details.md5 ?: details.bookId ?: "unknown")
                 if (file != null && file.length() > 0 && isValidBookFile(file)) return file
                 file?.delete()
             } catch (_: Exception) { }
@@ -82,7 +82,7 @@ class DownloadResolver {
                 // Skip fake IPFS links (just the website, not actual content)
                 if (link.url == "https://ipfs.tech/" || link.url == "https://ipfs.tech") continue
 
-                val file = downloadFile(link.url, client, tempDir, details.md5)
+                val file = downloadFile(link.url, client, tempDir, details.md5 ?: details.bookId ?: "unknown")
                 if (file != null && file.length() > 0 && isValidBookFile(file)) return file
                 file?.delete()
             } catch (_: Exception) { }
@@ -95,7 +95,7 @@ class DownloadResolver {
             for (link in slowLinks) {
                 try {
                     val resolvedUrl = webViewResolver.resolveUrl(link.url, DOWNLOAD_FILE_PATTERN)
-                    val file = downloadFile(resolvedUrl, client, tempDir, details.md5)
+                    val file = downloadFile(resolvedUrl, client, tempDir, details.md5 ?: details.bookId ?: "unknown")
                     if (file != null && file.length() > 0 && isValidBookFile(file)) return file
                     file?.delete()
                 } catch (_: Exception) { }
@@ -106,7 +106,7 @@ class DownloadResolver {
         val unknownLinks = details.downloadLinks.filter { it.type == DownloadLinkType.UNKNOWN }
         for (link in unknownLinks) {
             try {
-                val file = downloadFile(link.url, client, tempDir, details.md5)
+                val file = downloadFile(link.url, client, tempDir, details.md5 ?: details.bookId ?: "unknown")
                 if (file != null && file.length() > 0 && isValidBookFile(file)) return file
                 file?.delete()
             } catch (_: Exception) { }
@@ -200,6 +200,8 @@ class DownloadResolver {
                 if (referer == null) {
                     header("Referer", "https://annas-archive.gl/md5/$md5")
                 }
+                // DDoS-Guard may block downloads too — the interceptor on the
+                // app's OkHttpClient handles the JS challenge automatically.
             }
             .build()
 

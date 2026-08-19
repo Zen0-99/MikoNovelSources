@@ -34,8 +34,8 @@ class AnnasArchive : NovelSource() {
     override val lang: String = "all"
     override val hasMainPage: Boolean = false
     override val isNsfw: Boolean = false
-    override val versionName: String = "1.3.4"
-    override val versionCode: Int = 18
+    override val versionName: String = "2.0.0"
+    override val versionCode: Int = 21
     override val rateLimitMs: Long = 500L
 
     /**
@@ -136,6 +136,33 @@ class AnnasArchive : NovelSource() {
      */
     override suspend fun getChapterList(novelUrl: String): List<NovelChapter> {
         android.util.Log.i("AnnasArchive", "getChapterList: url=$novelUrl")
+
+        // Try cached EPUB FIRST — no network needed for already-downloaded books.
+        // This is critical for offline access: when Anna's Archive is down
+        // (DDoS-Guard, domain seizure, etc.), users must still be able to
+        // read books they already downloaded.
+        val cachedEpub = getCachedEpub(novelUrl)
+        if (cachedEpub != null && epubExtractor.isValidEpub(cachedEpub)) {
+            android.util.Log.i("AnnasArchive", "getChapterList: using cached EPUB (offline-safe)")
+            val pages = try {
+                epubExtractor.extractPages(cachedEpub)
+            } catch (e: Exception) {
+                android.util.Log.e("AnnasArchive", "getChapterList: cached extractPages failed", e)
+                null
+            }
+            if (pages != null && pages.size > 1) {
+                return pages.map { page ->
+                    NovelChapter(
+                        name = page.title,
+                        url = "${novelUrl}#page=${page.index}",
+                        chapterNumber = (page.index + 1).toFloat(),
+                    )
+                }
+            }
+            // Cached EPUB has issues — fall through to network fetch
+        }
+
+        // Network path: fetch book details and download EPUB
         val details = api.getBookDetailsByUrl(novelUrl)
         android.util.Log.i("AnnasArchive", "getChapterList: title='${details.title}', format=${details.format}, downloadLinks=${details.downloadLinks.size}")
 
@@ -189,11 +216,31 @@ class AnnasArchive : NovelSource() {
         val pageIdx = parsePageIndex(chapterUrl)
         val bookUrl = stripFragment(chapterUrl)
 
-        // Get the cached EPUB, or re-download if cache miss
+        // Try cached EPUB FIRST — no network needed for already-downloaded books.
+        // This is critical for offline access: when Anna's Archive is down,
+        // users must still be able to read books they already downloaded.
+        val cachedEpub = getCachedEpub(bookUrl)
+        if (cachedEpub != null && epubExtractor.isValidEpub(cachedEpub)) {
+            return if (pageIdx != null) {
+                epubExtractor.extractPageContent(cachedEpub, pageIdx)
+            } else {
+                epubExtractor.extractContent(cachedEpub)
+            }
+        }
+
+        // Cache miss — need network to fetch details and download
         val details = api.getBookDetailsByUrl(bookUrl)
-        val epubFile = getCachedEpub(bookUrl) ?: downloadAndCacheEpub(bookUrl, details)
+        val epubFile = downloadAndCacheEpub(bookUrl, details)
 
         if (epubFile == null || !epubExtractor.isValidEpub(epubFile)) {
+            // If no download links, the new site requires login — show helpful error
+            if (details.downloadLinks.isEmpty()) {
+                throw IOException(
+                    "Anna's Archive now requires a free account for downloads. " +
+                    "Please log in at annas-archive.is in your browser, " +
+                    "or try again later when the old domains (annas-archive.gl) are accessible."
+                )
+            }
             // Non-EPUB fallback: download and handle as before
             val tempDir = File(System.getProperty("java.io.tmpdir"), "annasarchive")
             tempDir.mkdirs()
@@ -219,7 +266,7 @@ class AnnasArchive : NovelSource() {
             return content
         }
 
-        // Extract the specific page from the cached EPUB
+        // Extract the specific page from the freshly downloaded EPUB
         return if (pageIdx != null) {
             epubExtractor.extractPageContent(epubFile, pageIdx)
         } else {
@@ -235,6 +282,13 @@ class AnnasArchive : NovelSource() {
         bookUrl: String,
         details: yokai.extension.novel.en.annasarchive.model.AnnasBookDetails,
     ): File? {
+        // The new Anna's Archive site (annas-archive.is/.sh/.mx) requires login
+        // for all downloads. If there are no download links, we can't download.
+        if (details.downloadLinks.isEmpty()) {
+            android.util.Log.w("AnnasArchive", "downloadAndCacheEpub: no download links available (new site requires login)")
+            return null
+        }
+
         // Retry the download up to 3 times — Anna's Archive download servers
         // can be unreliable (rate limiting, temporary failures, corrupted transfers).
         val maxRetries = 3

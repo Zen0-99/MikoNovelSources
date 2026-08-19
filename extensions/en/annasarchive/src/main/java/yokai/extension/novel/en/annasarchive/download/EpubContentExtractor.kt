@@ -154,7 +154,7 @@ class EpubContentExtractor {
                 }
 
                 val body = pageDoc.body()
-                val bodyHtml = body.html()
+                val bodyHtml = cleanHtml(body.html())
 
                 // Skip pages with no text content (covers, blank pages, image-only pages)
                 // TODO: Once image support is added, don't skip image-only pages
@@ -367,6 +367,75 @@ class EpubContentExtractor {
         }
 
         return tocMap
+    }
+
+    /**
+     * Clean HTML content for display in Miko's novel reader.
+     *
+     * The raw body.html() from Jsoup's XML parser can contain:
+     * - <style> and <script> blocks that render as visible garbage text
+     * - CSS class names and inline styles that the reader can't interpret
+     * - SVG elements, MathML, and other non-text markup
+     * - XML processing instructions and namespace declarations
+     * - Page-break markers and other print-specific artifacts
+     *
+     * This method strips all of that, keeping only the structural HTML that
+     * the reader can render: paragraphs, headings, emphasis, line breaks,
+     * lists, blockquotes, and tables.
+     */
+    private fun cleanHtml(html: String): String {
+        val doc = Jsoup.parse(html)
+
+        // Remove non-content elements entirely
+        doc.select("style, script, link, meta, iframe, object, embed, svg, math, " +
+            "head, noscript, template, audio, video, canvas, map, area").remove()
+
+        // Remove elements that are typically print/EPUB-specific artifacts:
+        // - .pagenum, .page-number, .pagebreak: page number markers
+        // - .calibre*: Calibre conversion artifacts
+        // - .MsoNormal: Word conversion artifacts
+        // - [role="doc-pagebreak"]: EPUB3 page break markers
+        doc.select(".pagenum, .page-number, .pagebreak, .page-break, " +
+            "[class*=calibre], [class*=MsoNormal], [class*=pagenum], " +
+            "[role=doc-pagebreak], [epub|type=pagebreak]").remove()
+
+        // Remove all class and style attributes — they don't work in Miko's
+        // reader and can cause rendering artifacts.
+        doc.getAllElements().forEach { el ->
+            el.removeAttr("class")
+            el.removeAttr("style")
+            el.removeAttr("id")
+            // Remove XML namespace attributes
+            el.attributes().filter { it.key.startsWith("xmlns") || it.key.contains(":") }
+                .forEach { el.removeAttr(it.key) }
+        }
+
+        // Unwrap span elements — they're usually just CSS containers with no
+        // structural meaning once classes are stripped.
+        doc.select("span").forEach { span ->
+            span.unwrap()
+        }
+
+        // Convert <div> to <p> if it contains text and no block-level children,
+        // otherwise unwrap it (divs are layout containers, not content).
+        doc.select("div").forEach { div ->
+            val hasBlockChildren = div.children().any { child ->
+                child.tagName() in setOf("p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+                    "ul", "ol", "blockquote", "table", "pre", "hr")
+            }
+            if (!hasBlockChildren && div.text().isNotBlank()) {
+                div.tagName("p")
+            } else {
+                div.unwrap()
+            }
+        }
+
+        // Normalize whitespace: collapse multiple blank lines
+        val cleaned = doc.body().html()
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
+
+        return cleaned
     }
 
     /**
