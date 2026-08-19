@@ -52,6 +52,9 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
     @Volatile
     private var workingBaseUrl: String? = null
 
+    @Volatile
+    private var workingSearchBaseUrl: String? = null
+
     /**
      * Fast-timeout client for domain discovery.
      */
@@ -68,7 +71,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
         val path = "/search?ext=epub&sort=&q=$encodedQuery&page=$page"
 
-        val (html, baseUrl) = fetchHtmlWithFallback(path)
+        val (html, baseUrl) = fetchHtmlForSearch(path)
         val unwrapped = html.replace("<!--", "").replace("-->", "")
         val document = Jsoup.parse(unwrapped, baseUrl + path)
 
@@ -84,7 +87,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         val encodedQuery = java.net.URLEncoder.encode(query, "UTF-8")
         val path = "/search?ext=epub&sort=&q=$encodedQuery&page=$page"
 
-        val (html, baseUrl) = fetchHtmlWithFallback(path)
+        val (html, baseUrl) = fetchHtmlForSearch(path)
         val unwrapped = html.replace("<!--", "").replace("-->", "")
         val document = Jsoup.parse(unwrapped, baseUrl + path)
 
@@ -101,7 +104,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
     suspend fun searchNewest(page: Int = 1): List<AnnasBookResult> {
         val path = "/search?ext=epub&sort=newest&page=$page"
 
-        val (html, baseUrl) = fetchHtmlWithFallback(path)
+        val (html, baseUrl) = fetchHtmlForSearch(path)
         val unwrapped = html.replace("<!--", "").replace("-->", "")
         val document = Jsoup.parse(unwrapped, baseUrl + path)
 
@@ -684,7 +687,7 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
     // ===== Utility methods =====
 
     private fun fixUrl(url: String, baseUrl: String): String {
-        val base = workingBaseUrl ?: baseUrl
+        val base = workingSearchBaseUrl ?: workingBaseUrl ?: baseUrl
         return when {
             url.startsWith("http") -> url
             url.startsWith("//") -> "https:$url"
@@ -693,6 +696,11 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
         }
     }
 
+    /**
+     * Fetch HTML for book details/downloads — tries OLD domains first
+     * (they have free downloads), then falls back to new domains.
+     * The DDoSGuardInterceptor in the app handles the JS challenge on old domains.
+     */
     private suspend fun fetchHtmlWithFallback(path: String): Pair<String, String> {
         // Try cached working domain first
         val cached = workingBaseUrl
@@ -705,12 +713,44 @@ class AnnasArchiveApi(private val client: OkHttpClient) {
             }
         }
 
-        // Try new domains first (they resolve reliably), then old domains
+        // Try OLD domains first (free downloads, DDoS-Guard handled by interceptor),
+        // then NEW domains as fallback (search/metadata only, no downloads)
         var lastError: Exception? = null
-        for (baseUrl in NEW_BASE_URLS + OLD_BASE_URLS) {
+        for (baseUrl in OLD_BASE_URLS + NEW_BASE_URLS) {
             try {
-                val html = fetchHtml(baseUrl + path, fastClient)
+                val html = fetchHtml(baseUrl + path, client)
                 workingBaseUrl = baseUrl
+                return Pair(html, baseUrl)
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw IOException("All Anna's Archive domains failed: ${lastError?.message}", lastError)
+    }
+
+    /**
+     * Fetch HTML for search — tries OLD domains first (same site, free downloads),
+     * then falls back to NEW domains (reliable DNS, but login required for downloads).
+     * Uses a separate cache so search domain preference doesn't affect download domain.
+     */
+    private suspend fun fetchHtmlForSearch(path: String): Pair<String, String> {
+        // Try cached search domain first
+        val cached = workingSearchBaseUrl
+        if (cached != null) {
+            try {
+                val html = fetchHtml(cached + path, client)
+                return Pair(html, cached)
+            } catch (e: Exception) {
+                workingSearchBaseUrl = null
+            }
+        }
+
+        // Try OLD domains first, then NEW domains
+        var lastError: Exception? = null
+        for (baseUrl in OLD_BASE_URLS + NEW_BASE_URLS) {
+            try {
+                val html = fetchHtml(baseUrl + path, client)
+                workingSearchBaseUrl = baseUrl
                 return Pair(html, baseUrl)
             } catch (e: Exception) {
                 lastError = e

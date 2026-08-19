@@ -236,9 +236,10 @@ class AnnasArchive : NovelSource() {
             // If no download links, the new site requires login — show helpful error
             if (details.downloadLinks.isEmpty()) {
                 throw IOException(
-                    "Anna's Archive now requires a free account for downloads. " +
-                    "Please log in at annas-archive.is in your browser, " +
-                    "or try again later when the old domains (annas-archive.gl) are accessible."
+                    "Anna's Archive downloads require the old domains (annas-archive.gl/.pk/.gd) " +
+                    "which are blocked by some VPN/DNS providers. " +
+                    "Enable DoH in Miko Settings → Network → DoH provider → Google, " +
+                    "or disable your VPN, then try again."
                 )
             }
             // Non-EPUB fallback: download and handle as before
