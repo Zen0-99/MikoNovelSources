@@ -43,3 +43,4 @@ include ':extensions:en:boxnovel'
 
 // Multi-language extensions
 include ':extensions:en:annasarchive'
+include ':extensions:en:librarygenesis'
