@@ -79,11 +79,11 @@ class LibraryGenesisApi(private val client: OkHttpClient) {
     }
 
     /**
-     * "Latest" on LibGen = most recently added editions/files.
-     * `mode:last` lists recent additions; `curtab=e` scopes to editions.
+     * Browse list. `mode:last` only returns journal articles without
+     * download links, so browse uses the EPUB-extension listing instead.
      */
     suspend fun latest(page: Int = 1): List<LibGenFile> {
-        val path = "/index.php?req=mode:last&curtab=e&page=$page"
+        val path = "/index.php?req=epub&column=extension&open=0&res=50&view=simple&phrase=1&page=$page"
         val (html, baseUrl) = fetchHtmlForSearch(path)
         val document = Jsoup.parse(html, baseUrl + path)
         return parseSearchResults(document, baseUrl)

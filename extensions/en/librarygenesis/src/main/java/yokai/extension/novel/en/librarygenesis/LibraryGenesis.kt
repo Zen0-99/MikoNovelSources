@@ -37,8 +37,8 @@ class LibraryGenesis : NovelSource() {
     override val lang: String = "all"
     override val hasMainPage: Boolean = false
     override val isNsfw: Boolean = true
-    override val versionName: String = "1.0.0"
-    override val versionCode: Int = 1
+    override val versionName: String = "1.0.1"
+    override val versionCode: Int = 2
     override val rateLimitMs: Long = 1000L
 
     private val api by lazy { LibraryGenesisApi(client) }
